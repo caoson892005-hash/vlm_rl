@@ -291,6 +291,38 @@ class EnvConfig:
     # (kWaitingShelfName, kWaitingShelfHalfThickness) and the two must agree.
     waiting_object_model: str = 'BookshelfA_01_002'
     waiting_object_half_thickness: float = 0.36
+    # --- `walking`: one person who meets the robot on its route ---
+    # [start_x, start_y, goal_x, goal_y] in the goal frame, one drawn per
+    # `walking` episode instead of start_poses x goals, reversed half the time.
+    walking_routes: list = field(default_factory=list)
+    # Radians, +-. The robot starts facing its goal, give or take this.
+    walking_yaw_noise: float = 0.35
+    # '<package>/<map yaml>' the walker's line is checked against, so nobody
+    # is sent through a shelf. Must be the map of the world being trained in.
+    walking_map: str = ''
+    # Metres a walker line must keep from anything not free on walking_map.
+    walking_path_clearance: float = 0.40
+    # How the walker crosses the route: share, |phi| range in degrees relative
+    # to the route heading (0 = same direction, 180 = head on), speed in m/s.
+    walking_categories: list = field(default_factory=lambda: [
+        {'name': 'head_on', 'share': 0.35, 'phi_min': 135.0,
+         'phi_max': 180.0, 'v_min': 0.3, 'v_max': 1.2},
+        {'name': 'crossing', 'share': 0.45, 'phi_min': 45.0,
+         'phi_max': 135.0, 'v_min': 0.3, 'v_max': 1.2},
+        {'name': 'overtake', 'share': 0.20, 'phi_min': 0.0,
+         'phi_max': 45.0, 'v_min': 0.15, 'v_max': 0.3}])
+    # Seconds from the walker appearing to the meeting point, [min, max].
+    walking_meet_time: list = field(default_factory=lambda: [4.0, 8.0])
+    # m/s the trigger assumes the robot covers along its route. Measured.
+    walking_robot_speed: float = 0.44
+    # The walker appears at most this far before the meeting point, metres.
+    walking_max_lead: float = 6.0
+    # And keeps walking this far past it before leaving the scene.
+    walking_after_meet: float = 3.0
+    # The meeting point stays at least this far before the goal.
+    walking_goal_clearance: float = 1.5
+    # Draws per route before another route is tried.
+    walking_max_tries: int = 20
     # A goal closer than this makes for an episode with no avoidance in it.
     minimum_goal_distance: float = 2.0
     # Upper bound, and only meaningful when free_space_map draws the pair. It

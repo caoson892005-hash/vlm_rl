@@ -37,6 +37,7 @@ import queue
 import re
 import threading
 import time
+from array import array
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass
@@ -361,28 +362,43 @@ class SocialVlmInteraction(Node):
         self.backend: Optional[QwenLoraBackend] = None
 
 
-        camera_qos = QoSProfile(
+        # RGB arrives before its same-stamp observations and tracks. Keep two
+        # pending samples for that join, while dropping older frames so the
+        # preview and VLM do not act on stale people positions.
+        camera_input_qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
-            depth=5,
+            depth=2,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        tracking_input_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=2,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        preview_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
             reliability=ReliabilityPolicy.BEST_EFFORT,
             durability=DurabilityPolicy.VOLATILE,
         )
 
         self.create_subscription(
             Image, str(self.get_parameter('rgb_topic').value),
-            self.image_callback, camera_qos)
+            self.image_callback, camera_input_qos)
         self.create_subscription(
             PeopleObservations, str(self.get_parameter('observations_topic').value),
-            self.observations_callback, 10)
+            self.observations_callback, tracking_input_qos)
         self.create_subscription(
             People, str(self.get_parameter('people_topic').value),
-            self.people_callback, 10)
+            self.people_callback, tracking_input_qos)
 
         self.states_pub = self.create_publisher(
             VlmPersonStates, str(self.get_parameter('states_topic').value), 10)
         # Publish labelled frames for debugging (rqt_image_view or RViz).
         self.labelled_scene_pub = self.create_publisher(
-            Image, str(self.get_parameter('labelled_scene_topic').value), camera_qos)
+            Image, str(self.get_parameter('labelled_scene_topic').value), preview_qos)
 
         if self.enabled:
             self.worker = threading.Thread(
@@ -482,7 +498,9 @@ class SocialVlmInteraction(Node):
         message.encoding = 'bgr8'
         message.is_bigendian = False
         message.step = message.width * 3
-        message.data = image.tobytes()
+        # ROS Image.data accepts array('B') directly, avoiding a Python-level
+        # per-byte validation pass for every RGB frame.
+        message.data = array('B', image.tobytes())
         return message
 
     def try_sample_scene(self, key: int) -> None:

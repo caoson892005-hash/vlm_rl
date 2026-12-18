@@ -649,17 +649,28 @@ env:
   # trước S7/goal sửa hôm nay). Chưa có số đo cho tổ hợp resume này.
   # Mix train talking: 10 phần tử cho xác suất chính xác 5 `none` / 5
   # `talking`. Không lấy `waiting` ở đợt train này.
+  #
+  # 15-12-2026, theo yêu cầu: đợt train `walking` (một người đi bộ gặp robot
+  # trên tuyến, xem khối walking_* bên dưới). 10 phần tử = 7 `none` / 3
+  # `walking`; không lấy `talking`/`waiting`. Bản 5/5 talking ngay trên là
+  # mix của đợt trước, muốn quay lại thì khôi phục danh sách đó.
+  #
+  # 16-12-2026, theo yêu cầu: 7/3 -> 6 `none` / 4 `walking`, train thêm 50k
+  # step resume từ final_model của run 20261215_230636 (7/3, head_on 0.35).
+  # Eval head_on của checkpoint đó (40 tập, deterministic): goal 40/40,
+  # closest TRUE trung bình 0.82 m (min 0.51 m), peak intrusion trung bình
+  # 0.102; người >= 0.6 m/s thì sát hơn (closest trung vị 0.72 m).
   scenarios:
     - none
     - none
     - none
     - none
     - none
-    - talking
-    - talking
-    - talking
-    - talking
-    - talking
+    - none
+    - walking
+    - walking
+    - walking
+    - walking
   scenario_settle_time: 0.6
 
   # Toạ độ trong frame `map` (robot spawn ở world (-3, -2) nên map = world + 3, +2).
@@ -1028,6 +1039,149 @@ env:
   # kWaitingShelfHalfThickness) - đổi một nơi phải đổi nơi kia.
   waiting_object_model: BookshelfA_01_002
   waiting_object_half_thickness: 0.36
+
+  # --- KỊCH BẢN `walking` (15-12-2026) ---
+  # Một người đi bộ GẶP robot trên đường đi tới goal. ros_env.py bốc mọi
+  # thứ (route_sampling.sample_walking_encounter), plugin chỉ cho `walker_1`
+  # đi một lượt theo lệnh "walking path x0 y0 x1 y1 speed v" (frame world):
+  #   1. chọn điểm gặp P trên đường thẳng start->goal, cách goal >=
+  #      walking_goal_clearance;
+  #   2. bốc nhóm góc phi (hướng người so với hướng tuyến) + tốc độ theo
+  #      walking_categories, và T = thời gian người đi tới P
+  #      (walking_meet_time, chặn để người xuất hiện <= walking_max_lead m
+  #      trước P);
+  #   3. người được SINH khi robot đã đi được (s_P - walking_robot_speed*T) m
+  #      dọc tuyến -> cả hai tới P cùng lúc dù robot quay đầu/đi vòng lúc đầu;
+  #   4. người đi tiếp walking_after_meet m sau P rồi đỗ xuống sàn; ros_env
+  #      lập kế hoạch gặp MỚI từ vị trí robot hiện tại tới cùng goal, hết chỗ
+  #      thì thôi.
+  # Đường người phải cách mọi ô không-trống trên walking_map >=
+  # walking_path_clearance. scene_type: ground_truth.py ánh xạ `walking` ->
+  # `passing`, giống semantic_fusion.py trên robot thật.
+  #
+  # walking_robot_speed 0.44: trung vị tốc độ trung bình của 3433 tập `none`
+  # về đích (15 log gần nhất ~/.ros/log, p10-p90 0.37-0.46 m/s), đo
+  # 15-12-2026 = (khoảng cách - 0.35) / (số step * 0.2).
+  #
+  # walking_map: map của talking_train.world (world mặc định trong
+  # gazebo.launch.py), map = world + (3, 0). Đổi world thì phải đổi map này.
+  walking_map: linorobot2_navigation/maps/waiting_rl_train.yaml
+  walking_path_clearance: 0.40
+  walking_yaw_noise: 0.35
+  # 16-12-2026, theo yêu cầu tăng head_on: 0.35/0.45/0.20 -> 0.55/0.30/0.15
+  # (head_on/crossing/overtake). share chỉ là trọng số tương đối.
+  walking_categories:
+    - {name: head_on, share: 0.55, phi_min: 135.0, phi_max: 180.0, v_min: 0.3, v_max: 1.2}
+    - {name: crossing, share: 0.30, phi_min: 45.0, phi_max: 135.0, v_min: 0.3, v_max: 1.2}
+    # robot max 0.5 m/s: người cùng chiều nhanh hơn ~0.3 m/s thì không vượt được
+    - {name: overtake, share: 0.15, phi_min: 0.0, phi_max: 45.0, v_min: 0.15, v_max: 0.3}
+  walking_meet_time: [4.0, 8.0]
+  walking_robot_speed: 0.44
+  walking_max_lead: 6.0
+  walking_after_meet: 3.0
+  walking_goal_clearance: 1.5
+  walking_max_tries: 20
+  # 94 tuyến [start_x, start_y, goal_x, goal_y] (frame goal = map ở đây), mỗi
+  # tập đảo chiều 50%. Ghép 13 start x 15 goal (start_poses/goals ở trên + 6
+  # start, 6 goal mới ở các góc phòng), giữ tuyến dài 3.5-9.0 m và đường
+  # thẳng cách vật cản >= 0.65 m trên waiting_rl_train (thấp nhất 0.70 m).
+  # Bốc thử 3000 tập offline: 2985 có người, head_on/crossing/overtake
+  # 37/40/22 %. Hình kiểm tra: scratchpad walking_5_routes.png (15-12-2026).
+  walking_routes:
+    - [0.00, 0.00, 3.50, 0.00]   # S0-G1 3.50 m, clear 1.33
+    - [0.00, 0.00, 4.00, 0.50]   # S0-G2 4.03 m, clear 1.33
+    - [0.00, 0.00, 4.50, 0.80]   # S0-G3 4.57 m, clear 1.33
+    - [0.00, 0.00, 5.50, -0.20]   # S0-G4 5.50 m, clear 1.33
+    - [0.00, 0.00, -3.00, -5.00]   # S0-G9 5.83 m, clear 1.33
+    - [0.00, 0.00, 6.00, 0.50]   # S0-G5 6.02 m, clear 1.33
+    - [0.00, 0.00, 3.50, 5.00]   # S0-G11 6.10 m, clear 1.07
+    - [0.00, 0.00, 6.50, -5.00]   # S0-G13 8.20 m, clear 1.33
+    - [0.00, 0.00, 8.50, 0.50]   # S0-G12 8.51 m, clear 1.33
+    - [0.50, 0.50, 4.00, 0.50]   # S1-G2 3.50 m, clear 1.21
+    - [0.50, 0.50, 0.00, -3.00]   # S1-G14 3.54 m, clear 1.21
+    - [0.50, 0.50, 4.50, 0.80]   # S1-G3 4.01 m, clear 1.21
+    - [0.50, 0.50, 5.50, -0.20]   # S1-G4 5.05 m, clear 1.21
+    - [0.50, 0.50, 3.50, 5.00]   # S1-G11 5.41 m, clear 1.19
+    - [0.50, 0.50, 6.00, 0.50]   # S1-G5 5.50 m, clear 1.21
+    - [0.50, 0.50, -3.00, -5.00]   # S1-G9 6.52 m, clear 1.20
+    - [0.50, 0.50, 8.50, 0.50]   # S1-G12 8.00 m, clear 1.21
+    - [0.50, 0.50, 6.50, -5.00]   # S1-G13 8.14 m, clear 1.21
+    - [1.00, 0.00, 4.50, 0.80]   # S2-G3 3.59 m, clear 1.69
+    - [1.00, 0.00, 5.50, -0.20]   # S2-G4 4.50 m, clear 1.91
+    - [1.00, 0.00, 6.00, 0.50]   # S2-G5 5.02 m, clear 1.70
+    - [1.00, 0.00, 3.50, 5.00]   # S2-G11 5.59 m, clear 1.83
+    - [1.00, 0.00, -3.00, -5.00]   # S2-G9 6.40 m, clear 1.55
+    - [1.00, 0.00, 6.50, -5.00]   # S2-G13 7.43 m, clear 1.90
+    - [1.00, 0.00, 8.50, 0.50]   # S2-G12 7.52 m, clear 1.70
+    - [0.30, 0.70, 4.00, 0.50]   # S3-G2 3.71 m, clear 0.93
+    - [0.30, 0.70, 0.00, -3.00]   # S3-G14 3.71 m, clear 0.93
+    - [0.30, 0.70, 4.50, 0.80]   # S3-G3 4.20 m, clear 0.93
+    - [0.30, 0.70, 5.50, -0.20]   # S3-G4 5.28 m, clear 0.93
+    - [0.30, 0.70, 3.50, 5.00]   # S3-G11 5.36 m, clear 0.93
+    - [0.30, 0.70, 6.00, 0.50]   # S3-G5 5.70 m, clear 0.93
+    - [0.30, 0.70, -3.00, -5.00]   # S3-G9 6.59 m, clear 0.92
+    - [0.30, 0.70, 8.50, 0.50]   # S3-G12 8.20 m, clear 0.93
+    - [0.30, 0.70, 6.50, -5.00]   # S3-G13 8.42 m, clear 0.93
+    - [3.00, -1.00, -0.50, -0.50]   # S4-G8 3.54 m, clear 1.75
+    - [3.00, -1.00, 0.00, -3.00]   # S4-G14 3.61 m, clear 1.25
+    - [3.00, -1.00, -1.00, 0.00]   # S4-G7 4.12 m, clear 1.25
+    - [3.00, -1.00, -1.50, -0.50]   # S4-G6 4.53 m, clear 1.76
+    - [3.00, -1.00, 6.50, -5.00]   # S4-G13 5.32 m, clear 1.90
+    - [3.00, -1.00, 8.50, 0.50]   # S4-G12 5.70 m, clear 1.70
+    - [3.00, -1.00, 3.50, 5.00]   # S4-G11 6.02 m, clear 1.95
+    - [3.00, -1.00, -3.00, -5.00]   # S4-G9 7.21 m, clear 1.25
+    - [4.00, 0.50, 8.50, 0.50]   # S5-G12 4.50 m, clear 1.70
+    - [4.00, 0.50, 3.50, 5.00]   # S5-G11 4.53 m, clear 1.63
+    - [4.00, 0.50, -0.50, -0.50]   # S5-G8 4.61 m, clear 1.71
+    - [4.00, 0.50, -1.00, 0.00]   # S5-G7 5.02 m, clear 1.20
+    - [4.00, 0.50, 0.00, -3.00]   # S5-G14 5.32 m, clear 1.30
+    - [4.00, 0.50, -1.50, -0.50]   # S5-G6 5.59 m, clear 1.54
+    - [4.00, 0.50, 6.50, -5.00]   # S5-G13 6.04 m, clear 1.90
+    - [4.00, 0.50, -3.00, -5.00]   # S5-G9 8.90 m, clear 1.55
+    - [6.00, 0.50, 6.50, -5.00]   # S6-G13 5.52 m, clear 1.70
+    - [6.00, 0.50, -0.50, -0.50]   # S6-G8 6.58 m, clear 1.70
+    - [6.00, 0.50, 0.00, -3.00]   # S6-G14 6.95 m, clear 1.23
+    - [6.00, 0.50, -1.00, 0.00]   # S6-G7 7.02 m, clear 1.21
+    - [6.00, 0.50, -1.50, -0.50]   # S6-G6 7.57 m, clear 1.60
+    - [-3.00, -1.50, -3.00, -5.00]   # S7-G9 3.50 m, clear 1.55
+    - [-3.00, -1.50, -3.50, 2.50]   # S7-G10 4.03 m, clear 1.05
+    - [-3.00, -1.50, 3.00, -1.00]   # S7-G0 6.02 m, clear 1.55
+    - [-3.00, -1.50, 3.50, 0.00]   # S7-G1 6.67 m, clear 1.55
+    - [-3.00, -1.50, 4.00, 0.50]   # S7-G2 7.28 m, clear 1.55
+    - [-3.00, -1.50, 4.50, 0.80]   # S7-G3 7.84 m, clear 1.55
+    - [-3.00, -1.50, 5.50, -0.20]   # S7-G4 8.60 m, clear 1.55
+    - [-3.00, 4.00, -1.50, -0.50]   # S8-G6 4.74 m, clear 0.74
+    - [-3.00, 4.00, 3.50, 5.00]   # S8-G11 6.58 m, clear 1.55
+    - [-3.00, 4.00, 4.50, 0.80]   # S8-G3 8.15 m, clear 0.70
+    - [-3.00, 4.00, -3.00, -5.00]   # S8-G9 9.00 m, clear 1.55
+    - [1.50, 5.00, 4.00, 0.50]   # S9-G2 5.15 m, clear 2.10
+    - [1.50, 5.00, 4.50, 0.80]   # S9-G3 5.16 m, clear 1.60
+    - [1.50, 5.00, 3.50, 0.00]   # S9-G1 5.39 m, clear 2.10
+    - [1.50, 5.00, -3.50, 2.50]   # S9-G10 5.59 m, clear 1.05
+    - [1.50, 5.00, 3.00, -1.00]   # S9-G0 6.18 m, clear 2.10
+    - [1.50, 5.00, 6.00, 0.50]   # S9-G5 6.36 m, clear 0.81
+    - [1.50, 5.00, 5.50, -0.20]   # S9-G4 6.56 m, clear 1.43
+    - [1.50, 5.00, 0.00, -3.00]   # S9-G14 8.14 m, clear 1.20
+    - [8.50, -1.00, 4.50, 0.80]   # S10-G3 4.39 m, clear 1.68
+    - [8.50, -1.00, 6.50, -5.00]   # S10-G13 4.47 m, clear 1.80
+    - [8.50, -1.00, 4.00, 0.50]   # S10-G2 4.74 m, clear 1.80
+    - [8.50, -1.00, 3.50, 0.00]   # S10-G1 5.10 m, clear 1.80
+    - [8.50, -1.00, 3.00, -1.00]   # S10-G0 5.50 m, clear 1.80
+    - [8.50, -1.00, 0.00, -3.00]   # S10-G14 8.73 m, clear 1.01
+    - [8.50, -4.50, 8.50, 0.50]   # S11-G12 5.00 m, clear 1.70
+    - [8.50, -4.50, 5.50, -0.20]   # S11-G4 5.24 m, clear 1.87
+    - [8.50, -4.50, 6.00, 0.50]   # S11-G5 5.59 m, clear 1.70
+    - [8.50, -4.50, 3.00, -1.00]   # S11-G0 6.52 m, clear 1.87
+    - [8.50, -4.50, 4.50, 0.80]   # S11-G3 6.64 m, clear 1.69
+    - [8.50, -4.50, 3.50, 0.00]   # S11-G1 6.73 m, clear 1.87
+    - [8.50, -4.50, 4.00, 0.50]   # S11-G2 6.73 m, clear 1.87
+    - [3.50, -5.00, 3.00, -1.00]   # S12-G0 4.03 m, clear 1.41
+    - [3.50, -5.00, 3.50, 0.00]   # S12-G1 5.00 m, clear 1.60
+    - [3.50, -5.00, 5.50, -0.20]   # S12-G4 5.20 m, clear 1.62
+    - [3.50, -5.00, 4.00, 0.50]   # S12-G2 5.52 m, clear 1.60
+    - [3.50, -5.00, 4.50, 0.80]   # S12-G3 5.89 m, clear 1.60
+    - [3.50, -5.00, 6.00, 0.50]   # S12-G5 6.04 m, clear 1.63
+    - [3.50, -5.00, 8.50, 0.50]   # S12-G12 7.43 m, clear 1.63
   minimum_goal_distance: 2.0
 
   # --- PHÂN PHỐI ĐÍCH (02-09-2026, quay lại list cố định + random yaw) ---

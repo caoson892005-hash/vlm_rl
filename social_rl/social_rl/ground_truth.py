@@ -56,6 +56,9 @@ _SCENARIO_SCENE_TYPE = {
     'passing': 'passing',
     'crossing': 'passing',
     'approaching': 'passing',
+    # Same collapse as semantic_fusion._VLM_STATE_TO_SCENE_TYPE on the real
+    # robot, so the field a `walking` episode trains on is the one deployed.
+    'walking': 'passing',
     'waiting': 'waiting',
     'none': '',
     '': '',

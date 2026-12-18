@@ -726,6 +726,20 @@ private:
   // token and put back to -y on every SelectScenario, like the offset band.
   double waiting_face_{-1.0};
 
+  // The `walking` walker's own line and speed, world frame. Unlike every other
+  // scenario the layout is NOT drawn here: ros_env draws it, because it needs
+  // the occupancy map (a walker must not cross a shelf) and the robot's
+  // progress along the route (the walker is spawned so that both reach the
+  // meeting point together). Set by the `path` / `speed` tokens and cleared on
+  // every SelectScenario, like the offset band.
+  bool walking_path_set_{false};
+  double walking_path_[4]{0.0, 0.0, 0.0, 0.0};
+  double walking_speed_{0.0};
+  // `loop` token: walk the line back and forth for good instead of once.
+  // Manual testing only (a person pacing while the robot is given goals by
+  // hand); ros_env never sends it.
+  bool walking_loop_{false};
+
   double NextUniform(double low, double high)
   {
     return std::uniform_real_distribution<double>(low, high)(rng_);
@@ -852,6 +866,48 @@ private:
     }
     spawned_ = true;
     gzmsg << "Spawned approaching scenario with " << count << " walker(s)\n";
+  }
+
+  // One person walks the line ros_env sent ("walking path x0 y0 x1 y1 speed
+  // v"), once, then parks under the floor. scene_type `walking`. Heading,
+  // speed and the meeting point with the robot are all ros_env's choice.
+  void SpawnWalkingPerson()
+  {
+    std::lock_guard<std::mutex> lock(actor_mutex_);
+    if (spawned_) {
+      return;
+    }
+    ClearScenario();
+    // Without a path this is ros_env's episode reset: the previous scene is
+    // already removed, and the walker is sent later, once the robot reaches
+    // its cue on the route. A malformed `path`/`speed` was reported while
+    // parsing.
+    if (!walking_path_set_ || walking_speed_ <= 0.0) {
+      gzmsg << "walking: scene cleared, waiting for `path ... speed ...`\n";
+      return;
+    }
+    const double x0 = walking_path_[0], y0 = walking_path_[1];
+    const double x1 = walking_path_[2], y1 = walking_path_[3];
+    if (walking_loop_) {
+      // A -> B, turn on the spot, B -> A, turn, repeat. The turns take
+      // kTurn seconds so the facing swings round instead of snapping.
+      constexpr double kTurn = 0.6;
+      const double heading = std::atan2(y1 - y0, x1 - x0);
+      const double back = heading + M_PI;
+      const double leg = std::hypot(x1 - x0, y1 - y0) / walking_speed_;
+      SpawnWalkingActor(
+        "walker_1", {{0.0, x0, y0, heading},
+          {leg, x1, y1, heading},
+          {leg + kTurn, x1, y1, back},
+          {2.0 * leg + kTurn, x0, y0, back},
+          {2.0 * leg + 2.0 * kTurn, x0, y0, heading}}, "walking", true);
+    } else {
+      WalkLine("walker_1", "walking", x0, y0, x1, y1, walking_speed_);
+    }
+    spawned_ = true;
+    gzmsg << "Spawned walking person (" << x0 << ", " << y0 << ") -> (" <<
+      x1 << ", " << y1 << ") at " << walking_speed_ << " m/s" <<
+      (walking_loop_ ? ", back and forth" : "") << "\n";
   }
 
   // Two people standing side by side with their backs to the robot, looking at
@@ -1007,6 +1063,42 @@ private:
       "), " << distance << " m from the face of " << kWaitingShelfName <<
       ", " << gaps[chosen] << " m from the route, d_obj " <<
       std::hypot(face_x - person_x, face_y - person_y) << " m\n";
+  }
+
+  // `corridor` (10-12-2026, rl_111): one person standing still ON the route,
+  // near its middle, so that in bookstore_corridor.world (routes run down the
+  // corridor centre line) they block the middle of a 2.5 m or 3.0 m corridor.
+  // The real robot met exactly this and drove into the wall: the earlier
+  // scenarios all left one side of the person wide open.
+  static constexpr double kCorridorRatioMin = 0.40;
+  static constexpr double kCorridorRatioMax = 0.60;
+  // Lateral offset from the route, metres; small, so the person stays in the
+  // middle third of the corridor and neither side becomes trivially wide.
+  static constexpr double kCorridorOffsetLimit = 0.20;
+
+  void SpawnCorridorPerson()
+  {
+    std::lock_guard<std::mutex> lock(actor_mutex_);
+    if (spawned_) {
+      return;
+    }
+    ClearScenario();
+    const double ratio = NextUniform(kCorridorRatioMin, kCorridorRatioMax);
+    const double offset = NextUniform(-kCorridorOffsetLimit, kCorridorOffsetLimit);
+    double person_x = 0.0;
+    double person_y = 0.0;
+    RoutePoint(ratio, offset, &person_x, &person_y);
+    // Any heading: rl_111 reads positions only, and a real person in a
+    // corridor may face anywhere.
+    const double facing = NextUniform(-M_PI, M_PI);
+    // Same actor and root constants as `waiting`, the calibrated standing pose.
+    SpawnTalkingActor(
+      "m_sweater", person_x, person_y,
+      facing + kStandingMeshYawOffset, 1.112927, 0.878344, 3.75, 0.0,
+      facing, "");
+    spawned_ = true;
+    gzmsg << "Spawned corridor person at (" << person_x << ", " << person_y <<
+      "), " << ratio << " along the route, " << offset << " m off it\n";
   }
 
   // The conversation pair is placed on the episode route. Its orientation is
@@ -1192,6 +1284,9 @@ private:
     talking_offset_min_ = default_talking_offset_min_;
     talking_offset_max_ = default_talking_offset_max_;
     waiting_face_ = -1.0;
+    walking_path_set_ = false;
+    walking_speed_ = 0.0;
+    walking_loop_ = false;
     double talking_goal_clearance = 0.0;
 
     // Latched republish of the bare name, so a late subscriber (zone_markers.py
@@ -1265,6 +1360,35 @@ private:
         }
         continue;
       }
+      // `walking` only: the walker's line (world frame) and speed in m/s.
+      if (token == "path") {
+        double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+        if (stream >> x0 >> y0 >> x1 >> y1) {
+          walking_path_[0] = x0;
+          walking_path_[1] = y0;
+          walking_path_[2] = x1;
+          walking_path_[3] = y1;
+          walking_path_set_ = true;
+        } else {
+          gzerr << "scenario command [" << command << "] has `path` without "
+                << "four numbers after it\n";
+        }
+        continue;
+      }
+      if (token == "loop") {
+        walking_loop_ = true;
+        continue;
+      }
+      if (token == "speed") {
+        double speed = 0.0;
+        if (stream >> speed && speed > 0.0) {
+          walking_speed_ = speed;
+        } else {
+          gzerr << "scenario command [" << command << "] has `speed` without "
+                << "a positive number after it\n";
+        }
+        continue;
+      }
       // The trainer supplies this for every talking episode. Keeping it in
       // the command, rather than a world constant, makes map-specific route
       // lengths and the RL goal threshold part of the same episode contract.
@@ -1282,8 +1406,8 @@ private:
         rng_.seed(static_cast<unsigned int>(std::stoul(token)));
       } catch (const std::exception &) {
         gzerr << "scenario command [" << command << "] carries [" << token
-              << "], which is neither a seed, `route`, `face`, `offset`, nor "
-              "`goal_clearance`\n";
+              << "], which is neither a seed, `route`, `face`, `offset`, "
+              "`path`, `speed`, `loop`, nor `goal_clearance`\n";
       }
     }
 
@@ -1310,10 +1434,14 @@ private:
       SpawnCrossingPeople();
     } else if (scenario == "approaching") {
       SpawnApproachingPeople();
+    } else if (scenario == "walking") {
+      SpawnWalkingPerson();
     } else if (scenario == "backs_turned") {
       SpawnBacksTurnedPeople();
     } else if (scenario == "waiting") {
       SpawnWaitingPeople();
+    } else if (scenario == "corridor") {
+      SpawnCorridorPerson();
     } else if (scenario == "gathering") {
       SpawnGatheringPeople();
     } else if (scenario == "static_pair") {
@@ -1321,8 +1449,8 @@ private:
       SpawnPeople();
     } else {
       gzerr << "Unknown scenario [" << scenario << "]. Known: talking, "
-        "passing, crossing, approaching, backs_turned, waiting, gathering, "
-        "static_pair, none\n";
+        "passing, crossing, approaching, backs_turned, waiting, corridor, "
+        "gathering, static_pair, none\n";
     }
   }
 

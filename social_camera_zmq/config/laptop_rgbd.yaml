@@ -2,7 +2,7 @@ zmq_camera_receiver:
   ros__parameters:
     # Use the Pi address from the existing receiver configuration; verify it
     # on the network before starting the stream.
-    connect_endpoint: tcp://172.20.10.2:5555
+    connect_endpoint: tcp://10.136.9.102:5555
     rgb_topic: camera.rgb.v1
     depth_topic: camera.depth.v1
     camera_info_topic: camera.info.v1

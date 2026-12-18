@@ -134,7 +134,9 @@ ros2 launch ldlidar_stl_ros2 ld19.launch.py port_name:=/dev/ttyUSB0
 # Terminal 3 — Chay depth cam
 
 ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true enable_sync:=true
-
+# Terminal 4-Stream 
+ros2 launch social_camera_zmq zmq_camera_sender.launch.py \
+  config_file:=$(ros2 pkg prefix social_camera_zmq)/share/social_camera_zmq/config/pi_realsense_d435i.yaml
 
 ### Trên laptop
 
@@ -147,10 +149,20 @@ ros2 run social_camera_zmq zmq_camera_receiver.py --ros-args \
 
 # Terminal laptop 2 — YOLO Pose, depth và tracking người:
 
+
 ros2 run social_perception social_vlm_perception.py --ros-args \
   --params-file "$(ros2 pkg prefix social_perception)/share/social_perception/config/social_vlm_perception_real.yaml" \
   -p target_frame:=odom \
   -p yolo_model_path:=/home/son/my_amr_thesis_test-main/src/my_amr_perception/weights/yolo26n-pose.pt
+
+
+ros2 run social_perception social_vlm_perception.py --ros-args \
+  --params-file "$(ros2 pkg prefix social_perception)/share/social_perception/config/social_vlm_perception_real.yaml" \
+  -p target_frame:=odom \
+  -p yolo_model_path:=/home/son/social_ninorobot/yolov8n.pt \
+  -p yolo_image_size:=416 \
+  -p yolo_device:=cuda:0
+
 
 target_frame:=odom phù hợp với bài test chưa chạy AMCL. Camera gắn trên robot phải có TF từ base_link tới frame camera; không dùng pose camera cố định theo map.
 
@@ -167,7 +179,7 @@ Tham số enable_vlm:=true là bắt buộc ở đây: profile robot thật (soc
 
 ros2 launch social_rl rl_agent.launch.py \
   model_path:=/home/son/social_rl_runs/20261016_085455/final_model.zip \
-  sim:=false localization:=false people:=perception rviz:=false
+  sim:=false localization:=true people:=perception rviz:=true
 
 
 
@@ -180,3 +192,37 @@ ros2 topic echo /social_perception/vlm_person_states
 
 
 ros2 run rqt_image_view rqt_image_view
+
+
+
+# Terminal 1:
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ros2 launch linorobot2_bringup bringup.launch.py base_serial_port:=/dev/ttyUSB1
+
+# Terminal 2: Chayj lidar
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ros2 launch ldlidar_stl_ros2 ld19.launch.py port_name:=/dev/ttyUSB0
+
+
+source /opt/ros/humble/setup.bash
+source /home/hung/ninorobot2/install/setup.bash
+
+ros2 run tf2_ros static_transform_publisher \
+  --x 0 --y 0 --z 0 --roll 0 --pitch 0 --yaw 0 \
+  --frame-id world --child-frame-id odom
+  
+  
+
+#Terminal 3: chay slam
+source install/setup.bash
+ros2 launch linorobot2_navigation slam.launch.py rviz:=true
+
+# Check camera:
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ros2 launch social_camera_zmq zmq_camera_sender.launch.py
+
+
+ls /dev/ttyUSB* /dev/ttyACM* 

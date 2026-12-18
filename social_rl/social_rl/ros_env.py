@@ -35,7 +35,8 @@ from social_rl.ground_truth import GroundTruthPeople
 from social_rl.observation import VECTOR_FEATURES, ObservationConfig
 from social_rl.reward import RewardConfig, evaluate_step
 from social_rl.route_sampling import (route_seed_frame, route_start_yaw,
-                                      sample_list_route)
+                                      sample_list_route,
+                                      sample_walking_encounter)
 from social_rl.ros_interface import (EnvConfig, PerceptionBridge,
                                      scale_action)
 from social_rl.velocity_smoother import VelocitySmoother
@@ -159,6 +160,39 @@ class FreeSpace:
         return float(goal[0]), float(goal[1])
 
 
+class WalkerMap:
+    """Whether a `walking` person's straight line stays on free floor.
+
+    Same reading of the map as FreeSpace -- only cells written free (254)
+    count, unknown is the unmapped outside -- eroded by `clearance` so the
+    person keeps that far from shelves and walls along the whole line.
+    """
+
+    def __init__(self, yaml_path: str, clearance: float):
+        with open(yaml_path) as handle:
+            meta = yaml.safe_load(handle)
+        self._resolution = float(meta['resolution'])
+        self._origin = (float(meta['origin'][0]), float(meta['origin'][1]))
+        image = FreeSpace._read_pgm(
+            os.path.join(os.path.dirname(yaml_path), meta['image']))
+        self._standable = np.zeros(image.shape, dtype=bool)
+        self._standable[FreeSpace._standable(
+            image, self._resolution, clearance)] = True
+
+    def _cell_free(self, x: float, y: float) -> bool:
+        height, width = self._standable.shape
+        column = int((x - self._origin[0]) / self._resolution)
+        row = height - 1 - int((y - self._origin[1]) / self._resolution)
+        return (0 <= column < width and 0 <= row < height
+                and bool(self._standable[row, column]))
+
+    def segment_clear(self, start, end) -> bool:
+        samples = max(2, int(math.dist(start, end) / self._resolution) + 1)
+        return all(self._cell_free(start[0] + (end[0] - start[0]) * t,
+                                   start[1] + (end[1] - start[1]) * t)
+                   for t in np.linspace(0.0, 1.0, samples))
+
+
 def resolve_map_path(reference: str) -> str:
     """'<package>/<relative path>' -> an absolute path in that package's share.
 
@@ -278,6 +312,23 @@ class SocialAvoidEnv(gym.Env):
                 f'{env_config.minimum_goal_distance:.1f}-'
                 f'{env_config.maximum_goal_distance:.1f} m away')
 
+        self._walker_map = None
+        if 'walking' in env_config.scenarios:
+            if not env_config.randomize_start:
+                raise ValueError('`walking` needs env.randomize_start: the '
+                                 'walker is planned on the route the robot '
+                                 'is teleported to')
+            if not env_config.walking_routes or not env_config.walking_map:
+                raise ValueError(
+                    '`walking` is in env.scenarios but env.walking_routes or '
+                    'env.walking_map is empty')
+            self._walker_map = WalkerMap(
+                resolve_map_path(env_config.walking_map),
+                env_config.walking_path_clearance)
+            self._logger.info(
+                f'walking: {len(env_config.walking_routes)} routes, walker '
+                f'lines checked on {env_config.walking_map}')
+
         self.action_space = gym.spaces.Box(
             low=-1.0, high=1.0, shape=(2,), dtype=np.float32)
         # A dict rather than one flat Box: the grid goes through a CNN and the
@@ -327,6 +378,13 @@ class SocialAvoidEnv(gym.Env):
         # towards world -y, 1 = +y), from the drawn route. None for every other
         # scenario.
         self._waiting_face = None
+        # `walking`: the drawn encounter (route_sampling.sample_walking_
+        # encounter, goal frame), whether its walker is in the scene yet, and
+        # how many walkers this episode has had.
+        self._walker_plan = None
+        self._walker_spawned = False
+        self._walker_seen = False
+        self._walker_spawns = 0
 
     # ------------------------------------------------------------------ time
 
@@ -466,15 +524,87 @@ class SocialAvoidEnv(gym.Env):
         # đường và đỗ xuống dưới sàn thì cảnh mới thực sự rỗng.
         if self._scenario in ('', 'none'):
             return
-        if self._ground_truth is not None:
-            if self._ground_truth.person_positions().shape[0] > 0:
-                return
-        elif self._bridge.people is not None and self._bridge.people.people:
+        if self._scenario == 'walking':
+            self._update_walker()
+            return
+        if not self._scene_empty():
             return
         message = String()
         message.data = self._with_route(self._scenario)
         self._scenario_pub.publish(message)
         self._respawns += 1
+
+    def _scene_empty(self) -> bool:
+        if self._ground_truth is not None:
+            return self._ground_truth.person_positions().shape[0] == 0
+        return not (self._bridge.people is not None
+                    and self._bridge.people.people)
+
+    def _draw_walker_plan(self, start, goal):
+        """One `walking` encounter on start -> goal, or None if none fits."""
+        config = self.env_config
+        for _ in range(config.walking_max_tries):
+            plan = sample_walking_encounter(
+                start, goal, categories=config.walking_categories,
+                meet_time=config.walking_meet_time,
+                robot_speed=config.walking_robot_speed,
+                max_lead=config.walking_max_lead,
+                after_meet=config.walking_after_meet,
+                goal_clearance=config.walking_goal_clearance,
+                path_is_clear=self._walker_map.segment_clear, rng=random)
+            if plan is not None:
+                return plan
+        return None
+
+    def _update_walker(self):
+        """Spawn the `walking` person on cue, and plan the next once it left.
+
+        The cue is the robot's progress along the planned start -> goal line,
+        not elapsed time: a robot that spent the first seconds turning on the
+        spot still meets the walker at the planned point.
+
+        A walker that has walked its line and parked under the floor is
+        followed by a fresh encounter planned from where the robot is NOW, on
+        to the same goal. When the rest of the route is too short to hold one
+        the scene stays empty for the remainder of the episode.
+        """
+        plan = self._walker_plan
+        if plan is None:
+            return
+        if self._walker_spawned:
+            if not self._scene_empty():
+                self._walker_seen = True
+            elif self._walker_seen:
+                robot_x, robot_y = self._robot_position_in_map()
+                self._walker_plan = self._draw_walker_plan(
+                    (robot_x, robot_y), self._goal)
+                self._walker_spawned = False
+                self._walker_seen = False
+            return
+
+        robot_x, robot_y = self._robot_position_in_map()
+        start, goal = plan['start'], plan['goal']
+        length = math.dist(start, goal)
+        progress = ((robot_x - start[0]) * (goal[0] - start[0])
+                    + (robot_y - start[1]) * (goal[1] - start[1])) / length
+        if progress < plan['trigger']:
+            return
+        spawn_x, spawn_y, _ = self._world.map_to_world(*plan['spawn'], 0.0)
+        end_x, end_y, _ = self._world.map_to_world(*plan['end'], 0.0)
+        message = String()
+        message.data = (
+            f'walking path {spawn_x:.3f} {spawn_y:.3f} {end_x:.3f} '
+            f'{end_y:.3f} speed {plan["speed"]:.3f}')
+        self._scenario_pub.publish(message)
+        self._walker_spawned = True
+        self._walker_seen = False
+        self._walker_spawns += 1
+        self._logger.info(
+            f'walker {self._walker_spawns} spawned at step {self._steps}: '
+            f'{plan["category"]} phi {plan["phi"]:+.0f} deg, '
+            f'{plan["speed"]:.2f} m/s, meets the route at '
+            f'({plan["meet"][0]:.2f}, {plan["meet"][1]:.2f}) in '
+            f'{plan["meet_time"]:.1f} s')
 
     def _with_route(self, scenario: str) -> str:
         """Append this episode's own start -> goal to the scenario command.
@@ -592,6 +722,24 @@ class SocialAvoidEnv(gym.Env):
             waiting_route = (gx, gy, sx, sy, face)
         self._waiting_face = (waiting_route[4] if waiting_route is not None
                               else None)
+        # `walking` carries its own route like `waiting`, and the walker is
+        # planned against it now, before the teleport, so a route on which no
+        # encounter fits can be swapped for another one.
+        walking_route, self._walker_plan = None, None
+        if scenario == 'walking':
+            for _ in range(len(self.env_config.walking_routes) * 2):
+                sx, sy, gx, gy = random.choice(self.env_config.walking_routes)
+                walking_route = (((sx, sy), (gx, gy)) if random.random() < 0.5
+                                 else ((gx, gy), (sx, sy)))
+                self._walker_plan = self._draw_walker_plan(*walking_route)
+                if self._walker_plan is not None:
+                    break
+            else:
+                raise RuntimeError(
+                    'no `walking` encounter fits any of env.walking_routes; '
+                    'check walking_map and the walking_* lengths')
+        self._walker_spawned = False
+        self._walker_seen = False
         # Unlike waiting, list-based scenarios had independently sampled ends.
         # Bind them into one route here so an optional reversal trains exactly
         # the same geometry in the opposite direction, without cross-pairing
@@ -605,7 +753,7 @@ class SocialAvoidEnv(gym.Env):
                     self.env_config.talking_minimum_route_distance
                     if scenario == 'talking' else None))
             if self.env_config.randomize_start and waiting_route is None
-            and self._free_space is None else None)
+            and walking_route is None and self._free_space is None else None)
 
         if self.env_config.randomize_start:
             if waiting_route is not None:
@@ -619,6 +767,11 @@ class SocialAvoidEnv(gym.Env):
                 noise = self.env_config.waiting_yaw_noise
                 start = (waiting_route[0], waiting_route[1],
                          heading + random.uniform(-noise, noise))
+            elif walking_route is not None:
+                (sx, sy), (gx, gy) = walking_route
+                noise = self.env_config.walking_yaw_noise
+                start = (sx, sy, math.atan2(gy - sy, gx - sx)
+                         + random.uniform(-noise, noise))
             elif self._free_space is not None:
                 start = self._free_space.sample_pose()
             else:
@@ -654,7 +807,9 @@ class SocialAvoidEnv(gym.Env):
             self._world.teleport_robot(
                 float(start[0]), float(start[1]), float(start[2]),
                 seed_frame=route_seed_frame(
-                    self.env_config.goal_frame, waiting_route, list_route))
+                    self.env_config.goal_frame,
+                    waiting_route if walking_route is None else walking_route,
+                    list_route))
             # The reseeded EKF and AMCL need a few cycles before TF reports the
             # new pose; sampling the goal any earlier measures the distance
             # from where the robot used to be.
@@ -671,6 +826,7 @@ class SocialAvoidEnv(gym.Env):
         # in front of the shelf next to the straight line from this start to
         # that goal, so the line crosses the person's zone.
         self._goal = (tuple(waiting_route[2:4]) if waiting_route is not None
+                      else walking_route[1] if walking_route is not None
                       else list_route[1] if list_route is not None
                       else self._sample_goal(robot_x, robot_y))
         self._route = self._episode_route(robot_x, robot_y, self._goal)
@@ -705,9 +861,17 @@ class SocialAvoidEnv(gym.Env):
         self._corrupted_steps = 0
         self._overshoot = 0.0
         self._respawns = 0
+        self._walker_spawns = 0
         self._logger.info(
             f'episode start -> scenario {self._scenario}, goal {self._goal}, '
             f'{state["goal_distance"]:.2f} m away')
+        if self._walker_plan is not None:
+            plan = self._walker_plan
+            self._logger.info(
+                f'walking plan: {plan["category"]} phi {plan["phi"]:+.0f} deg, '
+                f'{plan["speed"]:.2f} m/s, walker appears when the robot is '
+                f'{plan["trigger"]:.2f} m along the route, meets it at '
+                f'({plan["meet"][0]:.2f}, {plan["meet"][1]:.2f})')
         return observation, {'goal': self._goal, 'scenario': self._scenario}
 
     def step(self, action):
@@ -813,6 +977,9 @@ class SocialAvoidEnv(gym.Env):
             # How many times the scene had to be laid out again because its
             # people had finished walking. 0 for `talking`, which never empties.
             info['scenario_respawns'] = self._respawns
+            # `walking` only: how many walkers actually appeared. 0 means the
+            # robot never reached the cue, i.e. an episode with nobody in it.
+            info['walker_spawns'] = self._walker_spawns
             self._logger.info(
                 f'episode ended: {reason} after {self._steps} steps '
                 f'({self._scenario}), return {self._episode_reward:.1f}, '
@@ -824,7 +991,7 @@ class SocialAvoidEnv(gym.Env):
                 f'{self._corrupted_steps} steps with a misread label, '
                 f'worst step overshoot '
                 f'{self._overshoot * 1e3:.0f} ms, scene refilled '
-                f'{self._respawns}x')
+                f'{self._respawns}x, walkers {self._walker_spawns}')
         return observation, outcome.reward, outcome.terminated, truncated, info
 
     def render(self):

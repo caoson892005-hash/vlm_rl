@@ -1039,7 +1039,43 @@ một chỗ khác - nếu cố định thì policy học thuộc VỊ TRÍ chứ
                    animated_people_release.cpp)
     approaching    MỘT người đi ĐỐI ĐẦU về phía robot, 0.8-1.0 m/s
                    (11-09-2026, trước 0.5-0.9 m/s)
-    backs_turned   hai người đứng sát vai nhau, cùng QUAY LƯNG về phía robot
+    walking        (15-12-2026) MỘT người đi bộ GẶP robot trên tuyến, góc và
+                   tốc độ ngẫu nhiên theo env.walking_categories: head_on 35%
+                   (|phi| 135-180 độ, 0.3-1.2 m/s), crossing 45% (45-135 độ,
+                   0.3-1.2 m/s), overtake 20% (0-45 độ, 0.15-0.3 m/s - robot
+                   max 0.5 m/s nên người cùng chiều nhanh hơn thì không vượt
+                   được). KHÁC crossing/approaching: ros_env.py bốc hết
+                   (route_sampling.sample_walking_encounter), kiểm đường người
+                   trên env.walking_map (cách vật cản >= 0.40 m), và SINH người
+                   giữa tập khi robot đã đi được (s_P - 0.44*T) m dọc tuyến ->
+                   hai bên tới điểm gặp P cùng lúc. Lệnh tới plugin:
+                   "walking path x0 y0 x1 y1 speed v" (frame world); "walking"
+                   không kèm path (lúc reset) chỉ dọn cảnh. Người đi tiếp 3 m
+                   sau P rồi đỗ xuống sàn; ros_env lập kế hoạch gặp mới từ vị
+                   trí robot hiện tại, hết chỗ thì thôi. scene_type: `walking`
+                   -> `passing` (ground_truth.py, giống semantic_fusion.py).
+                   TUYẾN RIÊNG env.walking_routes: 94 cặp [sx, sy, gx, gy]
+                   (13 start x 15 goal, 3.5-9.0 m, đường thẳng cách vật cản
+                   >= 0.65 m trên waiting_rl_train), đảo chiều 50%, yaw về
+                   goal +- env.walking_yaw_noise.
+                   ĐO 15-12-2026, 30 tập lái thẳng tới goal (KHÔNG policy,
+                   không né): 30/30 sinh người, khoảng cách robot-người nhỏ
+                   nhất trung vị 0.11 m (max 0.40 m), peak intrusion unseen
+                   trung vị 0.490 (đỉnh có thể là 0.5) -> mọi tập đều thật sự
+                   gặp người. Người xuất hiện ở step trung vị 7 (max 29).
+                   Log mỗi tập: "walking plan: ..." lúc reset, "walker N
+                   spawned at step ..." lúc sinh, cuối tập "walkers N".
+                   LƯU Ý: talking_train.world KHÔNG có walker_1_proxy nên lidar
+                   không thấy người; người chỉ vào observation qua K_soc.
+                   TEST TAY (16-12-2026): thêm token `loop` -> người đi qua đi
+                   lại A <-> B mãi (quay đầu 0.6 s ở mỗi đầu), ros_env không
+                   bao giờ gửi token này. Toạ độ frame WORLD = map - (3, 0):
+                     ros2 topic pub -t 3 /animated_people/scenario \
+                       std_msgs/msg/String \
+                       "{data: 'walking path 2 -4 2 1 speed 0.8 loop'}"
+                   Đo 16-12-2026: y chạy -4.00..1.00, v 0.80, facing lệch
+                   vận tốc 0.0 deg, một vòng ~13.7 s. Xoá: data 'none'.
+    backs_turned  hai người đứng sát vai nhau, cùng QUAY LƯNG về phía robot
     waiting        (28-09-2026, VIẾT LẠI; 11-09 đổi tên từ `standing`) MỘT
                    người đứng yên trước kệ BookshelfA_01_002, quay mặt vào GIỮA
                    mặt kệ. Kệ được tìm theo TÊN trong world (dời kệ trong Gazebo

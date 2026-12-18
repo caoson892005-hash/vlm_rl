@@ -1,0 +1,266 @@
+===============================================================================
+ social_rl - BẢNG LỆNH NHANH (train / resume / tensorboard / eval)
+===============================================================================
+
+Đây chỉ là bảng tra lệnh. Lý do đằng sau từng tham số, lịch sử tuning, các bẫy
+đã gặp nằm ở social_rl/RUN_RL.txt - đọc file đó trước khi đổi tham số, đừng chỉ
+copy lệnh ở đây rồi đoán.
+
+Luôn cần 2 terminal chạy song song (xem RUN_RL.txt mục "CHỈ CẦN HAI TERMINAL"):
+
+    Terminal 1: Gazebo (mở trước, giữ suốt phiên)
+    Terminal 2: trainer / eval / tensorboard (lệnh bên dưới chạy ở đây)
+
+    Terminal 1:
+        cd ~/social_ninorobot && source install/setup.bash
+        ros2 launch linorobot2_gazebo gazebo.launch.py gui:=false
+
+-------------------------------------------------------------------------------
+ 1. TRAIN TỪ ĐẦU (trọng số ngẫu nhiên)
+-------------------------------------------------------------------------------
+
+    cd ~/social_ninorobot && source install/setup.bash
+    ros2 launch rl_111 rl_train.launch.py
+
+Đọc train.total_timesteps trong social_rl/config/rl_train.yaml để biết chạy
+bao lâu. Không truyền resume: là train mới hoàn toàn.
+
+-------------------------------------------------------------------------------
+ 2. TRAIN TIẾP TỪ CHECKPOINT (resume)
+-------------------------------------------------------------------------------
+
+    cd ~/social_ninorobot && source install/setup.bash
+    ros2 launch rl_111 rl_train.launch.py \
+        resume:=~/social_rl_runs/<run>/checkpoints/recurrent_ppo_<step>_steps.zip \
+        timesteps:=<SỐ BƯỚC TRAIN THÊM>
+        
+    
+
+
+Lưu ý:
+    - `timesteps` khi resume là "train THÊM bấy nhiêu step", KHÔNG phải tổng.
+      Đang ở 95000, muốn train thêm 60000 -> timesteps:=60000 (dừng ở 155000).
+    - Có thể truyền thẳng đường dẫn thư mục run thay vì file .zip
+      (resume:=~/social_rl_runs/<run>) - script tự lấy final_model.zip, hoặc
+      checkpoint mới nhất nếu không có final_model.zip.
+    - Run mới LUÔN ghi ra thư mục MỚI (timestamp khác), không ghi đè run cũ.
+    - Sửa `train:` trong YAML (learning_rate, ent_coef, n_steps...) trước khi
+      resume thì các khoá đó ĐƯỢC ép vào - xem RUN_RL.txt mục "--resume NUỐT
+      TOÀN BỘ MỤC train:" để biết khoá nào ép được, khoá nào không.
+    - Mỗi lần resume, optimizer Adam bị reset (trọng số giữ nguyên) - xem
+      train.py, comment "reset optimizer state (Adam moments) on resume".
+
+-------------------------------------------------------------------------------
+ 3. XEM TENSORBOARD
+-------------------------------------------------------------------------------
+
+    tensorboard --logdir ~/social_rl_runs
+
+Mở trình duyệt vào địa chỉ TensorBoard in ra (mặc định localhost:6006). Theo
+dõi để SHORTLIST checkpoint - KHÔNG chọn checkpoint cuối cùng để nghiệm thu chỉ
+bằng TensorBoard, phải chạy --eval bên dưới trên đúng file .zip.
+
+-------------------------------------------------------------------------------
+ 4. EVAL MỘT CHECKPOINT / MODEL (deterministic, không học)
+-------------------------------------------------------------------------------
+
+    cd ~/social_ninorobot && source install/setup.bash
+    ros2 run rl_111 train_rl \
+        --eval ~/social_rl_runs/<run>/checkpoints/recurrent_ppo_<step>_steps.zip \
+        --eval-episodes 40
+
+Có thể trỏ vào final_model.zip:
+
+    ros2 run rl_111 train_rl \
+        --eval ~/social_rl_runs/<run>/final_model.zip \
+        --eval-episodes 40
+
+Hoặc trỏ thẳng vào thư mục run (tự lấy final_model.zip, hoặc checkpoint mới
+nhất nếu không có):
+
+    ros2 run rl_111 train_rl --eval ~/social_rl_runs/<run> --eval-episodes 40
+
+--eval và --resume KHÔNG được dùng cùng lúc.
+
+Kết quả CHỈ in ra terminal (stdout), KHÔNG tự ghi file nào. Muốn giữ lại thì
+tự pipe qua tee:
+
+    ros2 run rl_111 train_rl --eval <...> --eval-episodes 40 | tee ~/eval_ten.txt
+
+In ra 2 phần:
+    - mỗi tập một dòng, in ngay khi tập đó chạy xong (outcome, scenario,
+      steps, return, intrusion, closest...)
+    - cuối cùng một bảng tổng kết: outcome/goal|hit_obstacle|timeout (%),
+      social/peak_intrusion, social/peak_unseen, social/clear_episodes (%),
+      mean closest (quan sát được / TRUE), tách riêng theo từng scenario, và
+      bảng "CHECKPOINT ACCEPTANCE" 4 tiêu chí PASS/FAIL kèm VERDICT cuối:
+          peak_unseen - peak_intrusion  < 0.10
+          clear episodes                > 60%
+          mean closest, TRUE            > 0.60 m
+          none goal                     > 90%
+      (xem hàm report_evaluation() / evaluation_acceptance() trong train.py
+      nếu cần đổi ngưỡng - đừng đổi tuỳ tiện, đây là tiêu chí nghiệm thu
+      chính thức ghi trong CLAUDE.md).
+
+===============================================================================
+ output_root - MỖI NGƯỜI CÓ CẦN TỰ TẠO FOLDER KHÔNG?
+===============================================================================
+
+KHÔNG. train.py tự tạo thư mục:
+
+    output_root = os.path.expanduser(train_config.get('output_root', '~/social_rl_runs'))
+    run_dir = args.run_dir or os.path.join(output_root, datetime.now().strftime('%Y%m%d_%H%M%S'))
+    os.makedirs(run_dir, exist_ok=True)
+
+- `output_root` mặc định là `~/social_rl_runs` (đọc từ train: trong
+  rl_train.yaml) - `~` được expanduser theo ĐÚNG user đang chạy, không hard-code
+  đường dẫn ai cả, nên máy người khác chạy ra đúng
+  /home/<user_của_họ>/social_rl_runs.
+- Mỗi lần train tạo một thư mục con đặt tên theo timestamp
+  (YYYYMMDD_HHMMSS), os.makedirs tự tạo luôn cả output_root nếu chưa có.
+- Người khác chỉ cần source workspace rồi chạy lệnh mục 1/2 ở trên - không cần
+  mkdir tay trước.
+
+chạy tay nhé kkk:
+# terminal 1: 
+source install/setup.bash
+ros2 launch linorobot2_gazebo gazebo.launch.py
+
+# terminal 2:
+source install/setup.bash
+ros2 topic pub --once /animated_people/scenario std_msgs/msg/String "{data: talking}"
+
+
+terminal 3:
+
+source install/setup.bash
+  ros2 launch rl_111 rl_agent.launch.py \
+    model_path:=~/social_rl_runs/20260927_234619/checkpoints/recurrent_ppo_72500_steps.zip \
+    people:=ground_truth \
+    localization:=true \
+    rviz:=true
+
+
+
+    source install/setup.bash
+ros2 topic pub --once /animated_people/scenario std_msgs/msg/String "{data: talking}"
+ros2 topic pub --once /animated_people/scenario std_msgs/msg/String "{data: passing}"       # 50/50 crossing|approaching, nhãn "passing"
+ros2 topic pub --once /animated_people/scenario std_msgs/msg/String "{data: crossing}"      # hình học cắt ngang (nhãn vẫn "passing")
+ros2 topic pub --once /animated_people/scenario std_msgs/msg/String "{data: approaching}"   # hình học đối đầu   (nhãn vẫn "passing")
+ros2 topic pub --once /animated_people/scenario std_msgs/msg/String "{data: backs_turned}"
+ros2 topic pub --once /animated_people/scenario std_msgs/msg/String "{data: none}"        # dọn sạch
+
+===============================================================================
+ 5. CHẠY THẬT - MỌI THỨ CẮM VÀO LAPTOP (base, lidar, RealSense, YOLO, RL)
+===============================================================================
+
+Package này tên `rl_111` (đổi từ `social_rl` ngày 10-12-2026 để không trùng
+package social_rl của nhánh VLM-RL). Checkpoint train trước ngày đó vẫn nạp
+được: rl_111/policy.py:checkpoint_policy_kwargs ánh xạ class cũ
+social_rl.policy.SocialGridExtractor sang rl_111.policy. KHÔNG chạy agent của
+social_rl và rl_111 cùng lúc - cả hai publish /cmd_vel.
+
+Policy chỉ đọc VỊ TRÍ người (/people), không cần VLM, không cần scene_type.
+
+Một máy nên không cần Pi, không cần social_camera_zmq. Mọi terminal:
+    cd ~/social_ninorobot && source /opt/ros/humble/setup.bash && source install/setup.bash
+
+Kiểm tra cổng trước:  ls -l /dev/serial/by-id/  (cổng ttyUSB0/1 có thể đổi
+khi cắm sang laptop - dùng đường dẫn by-id cho chắc). RealSense phải cắm cổng
+USB 3.
+
+T1 - base (micro-ROS) + EKF + URDF/TF:
+    ros2 launch linorobot2_bringup bringup.launch.py base_serial_port:=/dev/ttyUSB1
+  Đợi: `ros2 topic hz /odom` ra số đều. Không có thì chưa nối firmware.
+
+T2 - lidar LD19:
+    ros2 launch ldlidar_stl_ros2 ld19.launch.py port_name:=/dev/ttyUSB0
+  Đợi: `ros2 topic hz /scan` ~10 Hz.
+
+T3 - RealSense:
+    ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true enable_sync:=true
+  Đợi: `ros2 topic hz /camera/camera/color/image_raw` ra số.
+
+T4 - YOLO detect (chỉ bbox, không keypoint) + depth + tracking -> /people
+     (frame odom, không cần AMCL). Policy chỉ đọc vị trí người nên không cần
+     model pose; vị trí lấy từ tâm thân trong bbox + depth trung vị:
+    ros2 run social_perception social_vlm_perception.py --ros-args \
+      --params-file "$(ros2 pkg prefix social_perception)/share/social_perception/config/social_vlm_perception_real.yaml" \
+      -p target_frame:=odom \
+      -p yolo_model_path:=$HOME/social_ninorobot/yolov8n.pt \
+      -p yolo_device:=cuda:0
+  Một dòng WARN "YOLO checkpoint không xuất keypoints..." lúc đầu là bình
+  thường (chỉ in 1 lần). Muốn dùng lại model pose thì đổi yolo_model_path sang
+  $HOME/my_amr_thesis_test-main/src/my_amr_perception/weights/yolo26n-pose.pt
+  Đợi: đứng trước camera, `ros2 topic echo /people` có người, x/y hợp lý.
+  Kiểm TF: `ros2 run tf2_ros tf2_echo base_link camera_color_optical_frame`
+  phải ra transform (không thì /people bị bỏ hết).
+
+T5 - policy (đọc env_config.yaml cạnh model, goal ở frame odom):
+    __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia \
+    ros2 launch rl_111 rl_agent.launch.py \
+      model_path:=$HOME/social_rl_runs/20261027_210712_rl_1/final_model.zip \
+      sim:=false
+  Đợi log: "policy final_model.zip on cpu, obs 1x32x32 grid ... Waiting on /rl_goal_pose".
+
+T6 - gửi goal. Gốc odom = chỗ robot đứng lúc bật T1, x hướng mũi robot lúc đó.
+    ros2 topic pub --once /rl_goal_pose geometry_msgs/msg/PoseStamped \
+      "{header: {frame_id: odom}, pose: {position: {x: 3.0, y: 0.0}, orientation: {w: 1.0}}}"
+  Dừng khẩn: Ctrl+C ở T5 (node publish Twist 0 khi tắt). Lần đầu nên kê bánh
+  lên hoặc để goal ngắn 1.5-2 m.
+
+Muốn bấm goal trên bản đồ thay vì gửi toạ độ odom: thêm
+    localization:=true map:=$HOME/social_ninorobot/linorobot2_navigation/maps/map_real_vlm_rl.yaml rviz:=true
+vào T5, đặt 2D Pose Estimate cho AMCL trước. Nút 2D Goal Pose trong
+linorobot2_navigation.rviz đã publish sẵn /rl_goal_pose, không cần đổi.
+(map_real_vlm_rl chưa được cài vào install/ nên trỏ thẳng file nguồn.)
+
+Giới hạn đã biết của checkpoint 20261027_210712_rl_1 (đọc env_config.yaml):
+  - train với people_camera_only: false (thấy người 360°); robot thật chỉ thấy
+    trong nón camera 86°, người ở hông/sau chỉ còn bộ nhớ 6 s.
+  - kịch bản chỉ có none + waiting (người đứng yên); chưa gặp người đi bộ.
+  - lidar thật trúng chân người, sim thì xuyên qua actor.
+
+===============================================================================
+ 6. KỊCH BẢN HÀNH LANG + PHẠT GẦN VẬT CẢN (10-12-2026)
+===============================================================================
+
+Lý do: robot thật trong hành lang 2.5-3 m, người đứng giữa -> policy dồn sát
+tường rồi đâm. Reward cũ chỉ phạt vật cản lúc chạm (<= 0.30 m), không có vùng
+đệm; kịch bản train cũ (none/waiting) đều để một phía người trống trải.
+
+Đã thêm:
+  - reward.obstacle_proximity_zone 0.20 / obstacle_proximity_gain 1.5:
+    phạt tuyến tính khi lidar gần nhất < 0.50 m (đỉnh -0.30/step ở 0.30 m).
+  - kịch bản `corridor` (animated_people_release.cpp): 1 người đứng yên trên
+    route, 40-60% chiều dài, lệch <= 0.2 m.
+  - world linorobot2_gazebo/worlds/bookstore_corridor.world = bookstore.world
+    + 2 hành lang (bookstore.world giữ nguyên):
+        A rộng 2.5 m: map y 4.45..6.95, x -3.5..4.5
+        B rộng 3.0 m: map y -4.70..-1.70, x 3.0..10.0
+    Đo bằng lidar dọc đường giữa: A 1.25 m, B 1.50 m mọi điểm (thông).
+  - env.corridor_routes (8 route), scenarios 30% none / 30% waiting / 40%
+    corridor.
+  - Log/eval in thêm "closest obstacle" mỗi tập và outcome/hit_person.
+  - reward.proximity_zone 0.45 -> 0.35: phạt người bắt đầu từ 0.60 m
+    (tâm-tâm) thay vì 0.70 m, đỉnh -0.4865/step (gain 1.39 giữ nguyên).
+
+Số nền (checkpoint 20261027_210712_rl_1, 8 tập corridor, deterministic):
+    goal 12.5%  hit_obstacle 50.0%  timeout 37.5%  hit_person 0%
+    mean closest obstacle 0.58 m, mean closest person 1.25 m
+
+Terminal 1 - Gazebo với world hành lang (BẮT BUỘC, world thường không có tường):
+    __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia \
+    ros2 launch linorobot2_gazebo gazebo.launch.py gui:=false \
+      world:=$(ros2 pkg prefix linorobot2_gazebo)/share/linorobot2_gazebo/worlds/bookstore_corridor.world
+
+Terminal 2 - train tiếp từ checkpoint cũ (đổi reward/env không đổi kích
+thước mạng nên resume được):
+    __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia \
+    ros2 launch rl_111 rl_train.launch.py \
+      resume:=$HOME/social_rl_runs/20261027_210712_rl_1/final_model.zip \
+      timesteps:=150000
+
+Eval chỉ hành lang: chép rl_111/config/rl_train.yaml ra, đặt
+env.scenarios: [corridor], rồi
+    ros2 run rl_111 train_rl --config <file đó> --eval <model.zip> --eval-episodes 20

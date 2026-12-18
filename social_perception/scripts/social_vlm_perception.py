@@ -11,6 +11,7 @@ import threading
 import time
 import unicodedata
 import warnings
+from array import array
 from collections import deque
 from enum import IntEnum
 from pathlib import Path
@@ -534,10 +535,18 @@ class SocialVlmPerception(Node):
         self.odom_buffer = deque(maxlen=240)
         self.rgb_frames = 0
         self.depth_frames = 0
+        # A standalone YOLO benchmark omits depth, TF and ROS publication.
+        # Keep live stage averages to locate the actual throughput limit.
+        self._timing_window_start = time.perf_counter()
+        self._timing_callback_start = 0
+        self._timing_processed = 0
+        self._timing_sums = [0.0, 0.0, 0.0, 0.0]
+        self._publication_sums = {}
         self.tracks = {}
         self.tracks_generation = 0
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
+        self._target_tf_missing = False
 
         self.state_lock = threading.Lock()
         self.latest_people = {}
@@ -607,8 +616,14 @@ class SocialVlmPerception(Node):
                               else None)
         self.detections_pub = self.create_publisher(
             Detection2DArray, str(self.get_parameter('yolo_people_topic').value), 10)
+        # A live preview should keep only the newest image. Reliable delivery
+        # remains compatible with existing RViz displays, while a slow viewer
+        # cannot accumulate ten stale frames in the publisher history.
         self.annotated_pub = self.create_publisher(
-            Image, '/social_perception/annotated_image', 10)
+            Image, '/social_perception/annotated_image',
+            QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+                       reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.VOLATILE))
         self.depth_visual_pub = self.create_publisher(
             Image, '/social_perception/depth_visualization', 10)
         self.markers_pub = self.create_publisher(
@@ -771,7 +786,10 @@ class SocialVlmPerception(Node):
         return None
 
     def depth_callback(self, message):
-        if self.depth_raw_pub is not None:
+        # The raw-depth relay only serves recorders. Avoid copying every
+        # aligned frame into DDS when no recorder is attached.
+        if (self.depth_raw_pub is not None and
+                self.depth_raw_pub.get_subscription_count() > 0):
             self.depth_raw_pub.publish(message)
         with self.sensor_lock:
             self.depth_msg = message
@@ -1194,19 +1212,31 @@ class SocialVlmPerception(Node):
     def target_transform(self, source_frame, stamp):
         """Look up one camera-to-target transform for the whole RGB-D frame."""
         if not source_frame:
-            self.get_logger().warn(
-                'Camera frame_id is empty; cannot transform RGB-D points',
-                throttle_duration_sec=2.0)
+            if not self._target_tf_missing:
+                self.get_logger().warn(
+                    'Camera frame_id is empty; cannot transform RGB-D points')
+                self._target_tf_missing = True
             return None
         try:
-            return self.tf_buffer.lookup_transform(
+            transform = self.tf_buffer.lookup_transform(
                 self.target_frame, source_frame, rclpy.time.Time.from_msg(stamp),
-                timeout=Duration(seconds=0.05))
+                # 0.1 s: two EKF periods at 20 Hz. RGB stamps run up to
+                # ~30 ms ahead of the newest odom TF, and 0.05 s (one
+                # period) still missed the next update every 6-10 s.
+                timeout=Duration(seconds=0.1))
         except TransformException as error:
-            self.get_logger().warn(
-                f'TF {source_frame} -> {self.target_frame}: {error}',
-                throttle_duration_sec=2.0)
+            # One warning per outage keeps the missing localization visible
+            # without flooding the terminal; frames still lack 3-D positions.
+            if not self._target_tf_missing:
+                self.get_logger().warn(
+                    f'TF {source_frame} -> {self.target_frame}: {error}')
+                self._target_tf_missing = True
             return None
+        if self._target_tf_missing:
+            self.get_logger().info(
+                f'TF {source_frame} -> {self.target_frame} available again')
+            self._target_tf_missing = False
+        return transform
 
     @staticmethod
     def transform_optical_point(optical, transform):
@@ -1368,6 +1398,7 @@ class SocialVlmPerception(Node):
         self.tracked_state_pub.publish(message)
 
     def rgb_callback(self, rgb_msg):
+        frame_start = time.perf_counter()
         if self.rgb_raw_pub is not None:
             self.rgb_raw_pub.publish(rgb_msg)
         self.rgb_frames += 1
@@ -1404,6 +1435,7 @@ class SocialVlmPerception(Node):
             return
 
         self.publish_depth_visualization(depth_image, depth_msg.header)
+        prepared_at = time.perf_counter()
         yolo_uses_cuda = self.yolo_device.lower() not in ('cpu', 'mps')
         lock_context = (self.ml_execution_lock if yolo_uses_cuda
                         else contextlib.nullcontext())
@@ -1415,6 +1447,7 @@ class SocialVlmPerception(Node):
                 imgsz=self.image_size, device=self.yolo_device,
                 tracker=str(self.bytetrack_config), persist=True,
                 verbose=False)[0]
+        inferred_at = time.perf_counter()
         detections = Detection2DArray()
         detections.header = rgb_msg.header
         people = People()
@@ -1670,18 +1703,77 @@ class SocialVlmPerception(Node):
         if removed_completed_result and len(visible_ids) < 2:
             self.get_logger().info(
                 'TRẠNG THÁI: KHÔNG CÓ CẶP NGƯỜI TRONG CAMERA')
+        processed_at = time.perf_counter()
         self.mark_first_frame_done()
+        publication_times = {}
+        last_publication = time.perf_counter()
+
+        def record_publication(name):
+            nonlocal last_publication
+            now = time.perf_counter()
+            publication_times[name] = now - last_publication
+            last_publication = now
+
         self.detections_pub.publish(detections)
+        record_publication('detections')
         self.people_pub.publish(people)
+        record_publication('people')
         self.tracks_pub.publish(people)
+        record_publication('tracks')
         self.observations_pub.publish(observations)
+        record_publication('observations')
         self.orientations_pub.publish(orientations)
+        record_publication('orientations')
         self.publish_tracked_state(rgb_msg.header, visible_tracks)
+        record_publication('tracked_state')
         self.markers_pub.publish(markers)
-        self.annotated_pub.publish(self.cv_image_message(annotated, rgb_msg.header))
+        record_publication('markers')
+        annotated_msg = self.cv_image_message(annotated, rgb_msg.header)
+        record_publication('image_encode')
+        self.annotated_pub.publish(annotated_msg)
+        record_publication('image_publish')
+        published_at = time.perf_counter()
+        self._report_frame_timing(
+            frame_start, prepared_at, inferred_at, processed_at, published_at,
+            publication_times)
         # VLM pair-crop generation and talking/not-talking inference are
         # disabled.
         # self.enqueue_vlm_scene(image, candidates, people.header)
+
+    def _report_frame_timing(self, started, prepared, inferred, processed,
+                             published, publication_times):
+        """Log live stage averages every 10 s without timing every helper call."""
+        self._timing_processed += 1
+        for index, duration in enumerate((
+                prepared - started, inferred - prepared,
+                processed - inferred, published - processed)):
+            self._timing_sums[index] += duration
+        for name, duration in publication_times.items():
+            self._publication_sums[name] = (
+                self._publication_sums.get(name, 0.0) + duration)
+        window = published - self._timing_window_start
+        if window < 10.0:
+            return
+        count = self._timing_processed
+        callback_count = self.rgb_frames - self._timing_callback_start
+        prepare_ms, yolo_ms, geometry_ms, publish_ms = (
+            1000.0 * total / count for total in self._timing_sums)
+        slowest_publishers = sorted(
+            self._publication_sums.items(), key=lambda item: item[1],
+            reverse=True)[:3]
+        publish_detail = ', '.join(
+            f'{name}={1000.0 * total / count:.1f} ms'
+            for name, total in slowest_publishers)
+        self.get_logger().debug(
+            f'RGB pipeline: callbacks={callback_count / window:.1f} Hz, '
+            f'output={count / window:.1f} Hz; avg prepare={prepare_ms:.1f} ms, '
+            f'YOLO={yolo_ms:.1f} ms, geometry/TF={geometry_ms:.1f} ms, '
+            f'publish={publish_ms:.1f} ms; slowest: {publish_detail}')
+        self._timing_window_start = published
+        self._timing_callback_start = self.rgb_frames
+        self._timing_processed = 0
+        self._timing_sums = [0.0, 0.0, 0.0, 0.0]
+        self._publication_sums = {}
 
     @staticmethod
     def make_detection(rgb_msg, bbox, score):
@@ -1845,10 +1937,16 @@ class SocialVlmPerception(Node):
         output.encoding = 'bgr8'
         output.is_bigendian = 0
         output.step = output.width * 3
-        output.data = image.tobytes()
+        # Humble's Image setter checks bytes one by one before copying them.
+        # A uint8 array takes its validated fast path and preserves BGR order.
+        output.data = array('B', image.tobytes())
         return output
 
     def publish_depth_visualization(self, depth_image, depth_header):
+        # The colour map is only for debugging. Skip full-frame percentiles
+        # and publication when no subscriber can consume the result.
+        if self.depth_visual_pub.get_subscription_count() == 0:
+            return
         finite = np.isfinite(depth_image) & (depth_image >= self.min_depth) & (
             depth_image <= self.max_depth)
         normalized = np.zeros(depth_image.shape, dtype=np.uint8)
